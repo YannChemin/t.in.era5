@@ -36,8 +36,16 @@
 # % type: string
 # % multiple: yes
 # % required: yes
-# % options: precipitation,temperature,temperature_min,temperature_max,dewpoint_temperature,potential_evaporation,solar_radiation,wind_u,wind_v,surface_pressure,snowfall
-# % description: Climate variables to import, one STRDS per variable (named <output_prefix>_<variable>)
+# % options: precipitation,temperature,temperature_min,temperature_max,dewpoint_temperature,potential_evaporation,solar_radiation,wind_u,wind_v,surface_pressure,snowfall,mean_sea_level_pressure,snow_depth,snowmelt,latent_heat_flux,net_solar_radiation,net_thermal_radiation,clear_sky_solar_radiation,land_sea_mask,soil_type,soil_water_1,soil_water_2,soil_water_3,soil_water_4,soil_temperature_1,soil_temperature_2,soil_temperature_3,soil_temperature_4,geopotential_pl,temperature_pl,wind_u_pl,wind_v_pl,specific_humidity_pl
+# % description: Climate variables to import, one STRDS per variable (named <output_prefix>_<variable>); the *_pl variables are on pressure levels and need pressure_levels= (one STRDS per variable and level)
+# %end
+# %option
+# % key: pressure_levels
+# % type: integer
+# % multiple: yes
+# % required: no
+# % options: 1,2,3,5,7,10,20,30,50,70,100,125,150,175,200,225,250,300,350,400,450,500,550,600,650,700,750,775,800,825,850,875,900,925,950,975,1000
+# % description: Pressure levels in hPa for the *_pl variables; each becomes its own STRDS named <output_prefix>_<variable>_<level>. Required with any *_pl variable, ignored otherwise
 # %end
 # %option
 # % key: start
@@ -82,6 +90,10 @@
 # %flag
 # % key: c
 # % description: Use the CDS API instead of ARCO-ERA5 (Google Cloud) for the plain-ERA5 tier -- requires a working ~/.cdsapirc for that tier too; by default that tier reads the public, no-login ARCO-ERA5 Zarr archive instead
+# %end
+# %flag
+# % key: m
+# % description: Monthly means instead of daily -- one raster per calendar month, read from the CDS monthly-means products (reanalysis-era5-land-monthly-means, reanalysis-era5-single-levels-monthly-means and reanalysis-era5-pressure-levels-monthly-means). Needs a working ~/.cdsapirc. This is the only mode that supports pressure levels: ARCO-ERA5 stores pressure-level data in whole-globe all-37-level chunks of about 154 MB per single hour, so neither an area nor a level subset reduces what must be transferred, which makes any multi-year pressure-level request impractical there. Accumulated fields come back as the monthly mean of the daily total, which is how ECMWF publishes them
 # %end
 # %flag
 # % key: h
@@ -143,11 +155,61 @@ def cleanup():
         shutil.rmtree(TMP_DIR, ignore_errors=True)
 
 
+# The 37 pressure levels ERA5 is published on, in hPa. The subset a
+# request actually uses comes from the pressure_levels= option.
+PRESSURE_LEVELS = [
+    1,
+    2,
+    3,
+    5,
+    7,
+    10,
+    20,
+    30,
+    50,
+    70,
+    100,
+    125,
+    150,
+    175,
+    200,
+    225,
+    250,
+    300,
+    350,
+    400,
+    450,
+    500,
+    550,
+    600,
+    650,
+    700,
+    750,
+    775,
+    800,
+    825,
+    850,
+    875,
+    900,
+    925,
+    950,
+    975,
+    1000,
+]
+
 # Nominal native grid spacing in degrees, used as a write_geotiff()
 # fallback when a requested area is smaller than one grid cell (CDS then
 # returns a single point along that axis, with nothing to diff against).
 NATIVE_RESOLUTION_DEG = {
-    "era5land": 0.1, "era5": 0.25, "arco": 0.25, "arco_gap_cds": 0.25,
+    "era5land": 0.1,
+    "era5": 0.25,
+    "arco": 0.25,
+    "arco_gap_cds": 0.25,
+    # Monthly means come from several collections at two spacings
+    # (ERA5-Land 0.1, single- and pressure-level 0.25); the coarser one is
+    # the safe fallback, and it is only ever consulted when the requested
+    # area is smaller than a single grid cell.
+    "monthly": 0.25,
 }
 
 # Public, no-auth-required Google Cloud Zarr mirror of ERA5 (plain, not
@@ -206,7 +268,9 @@ def _deaccumulate_hourly(da, time_dim, reset_hours):
     diffed = da.diff(time_dim)
     is_reset = hour[1:].isin(list(reset_hours))
     hourly = xr.where(is_reset, da.isel({time_dim: slice(1, None)}), diffed)
-    return hourly.assign_coords({time_dim: da[time_dim].isel({time_dim: slice(1, None)})})
+    return hourly.assign_coords(
+        {time_dim: da[time_dim].isel({time_dim: slice(1, None)})}
+    )
 
 
 # ECMWF raw forecast-cycle accumulated fields (ARCO-ERA5 and plain-ERA5's
@@ -252,6 +316,7 @@ def _arco_availability(ds_full, month_end_excl):
     if month_last_day <= valid_stop_era5t:
         return "era5t"
     return "unavailable"
+
 
 # variable key -> CDS variable name (same name used for both ERA5-Land and
 # ERA5), whether it's an accumulated (flux/depth-since-last-step) field
@@ -335,6 +400,183 @@ VARIABLES = {
         convert=lambda x: x * 1000.0,  # m (of water equiv.) -> mm
         description="Snowfall, daily sum (mm/d water equivalent)",
     ),
+    # --- Fields ERA5-Land does not model -------------------------------------
+    # `era5land=False` skips the ERA5-Land tier outright for these rather than
+    # letting the request fail and warn on every chunk: ERA5-Land is a
+    # land-surface rerun driven by ERA5's atmosphere, so it publishes no
+    # mean-sea-level pressure, and its land-sea mask and soil type are
+    # invariant fields of the plain-ERA5 grid.
+    "mean_sea_level_pressure": dict(
+        cds_name="mean_sea_level_pressure",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        era5land=False,
+        convert=lambda x: x / 1000.0,  # Pa -> kPa
+        description="Mean sea level pressure, daily mean (kPa)",
+    ),
+    "land_sea_mask": dict(
+        cds_name="land_sea_mask",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        era5land=False,
+        static=True,
+        convert=lambda x: x,
+        description="Land-sea mask, fraction of the cell that is land (0-1)",
+    ),
+    "soil_type": dict(
+        cds_name="soil_type",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        era5land=False,
+        static=True,
+        convert=lambda x: x,
+        description="ECMWF soil type class (1-7)",
+    ),
+    "snow_depth": dict(
+        cds_name="snow_depth",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        convert=lambda x: x * 1000.0,  # m of water equivalent -> mm
+        description="Snow depth, daily mean (mm water equivalent)",
+    ),
+    "snowmelt": dict(
+        cds_name="snowmelt",
+        accumulated=True,
+        convert=lambda x: x * 1000.0,  # m -> mm
+        description="Snowmelt, daily sum (mm/d water equivalent)",
+    ),
+    "latent_heat_flux": dict(
+        cds_name="surface_latent_heat_flux",
+        accumulated=True,
+        convert=lambda x: x / 1.0e6,  # J/m2 -> MJ/m2
+        description="Surface latent heat flux, daily sum (MJ/m2/d)",
+    ),
+    "net_solar_radiation": dict(
+        cds_name="surface_net_solar_radiation",
+        accumulated=True,
+        convert=lambda x: x / 1.0e6,
+        description="Surface net solar radiation, daily sum (MJ/m2/d)",
+    ),
+    "net_thermal_radiation": dict(
+        cds_name="surface_net_thermal_radiation",
+        accumulated=True,
+        convert=lambda x: x / 1.0e6,
+        description="Surface net thermal radiation, daily sum (MJ/m2/d)",
+    ),
+    "clear_sky_solar_radiation": dict(
+        cds_name="surface_solar_radiation_downward_clear_sky",
+        accumulated=True,
+        era5land=False,
+        convert=lambda x: x / 1.0e6,
+        description="Clear-sky surface solar radiation downwards, daily sum (MJ/m2/d)",
+    ),
+    # --- Soil layers (ERA5 and ERA5-Land share the same four-layer scheme) ---
+    "soil_water_1": dict(
+        cds_name="volumetric_soil_water_layer_1",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        convert=lambda x: x,
+        description="Volumetric soil water, layer 1 (0-7 cm), daily mean (m3/m3)",
+    ),
+    "soil_water_2": dict(
+        cds_name="volumetric_soil_water_layer_2",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        convert=lambda x: x,
+        description="Volumetric soil water, layer 2 (7-28 cm), daily mean (m3/m3)",
+    ),
+    "soil_water_3": dict(
+        cds_name="volumetric_soil_water_layer_3",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        convert=lambda x: x,
+        description="Volumetric soil water, layer 3 (28-100 cm), daily mean (m3/m3)",
+    ),
+    "soil_water_4": dict(
+        cds_name="volumetric_soil_water_layer_4",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        convert=lambda x: x,
+        description="Volumetric soil water, layer 4 (100-289 cm), daily mean (m3/m3)",
+    ),
+    "soil_temperature_1": dict(
+        cds_name="soil_temperature_level_1",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        convert=lambda x: x - 273.15,  # K -> degC
+        description="Soil temperature, layer 1 (0-7 cm), daily mean (deg C)",
+    ),
+    "soil_temperature_2": dict(
+        cds_name="soil_temperature_level_2",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        convert=lambda x: x - 273.15,  # K -> degC
+        description="Soil temperature, layer 2 (7-28 cm), daily mean (deg C)",
+    ),
+    "soil_temperature_3": dict(
+        cds_name="soil_temperature_level_3",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        convert=lambda x: x - 273.15,  # K -> degC
+        description="Soil temperature, layer 3 (28-100 cm), daily mean (deg C)",
+    ),
+    "soil_temperature_4": dict(
+        cds_name="soil_temperature_level_4",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        convert=lambda x: x - 273.15,  # K -> degC
+        description="Soil temperature, layer 4 (100-289 cm), daily mean (deg C)",
+    ),
+    # --- Pressure-level fields -----------------------------------------------
+    # These exist only above the surface, so ERA5-Land has none of them, and
+    # they are served only by the CDS monthly-means product (see the -m flag).
+    # Geopotential is divided by standard gravity to give geopotential height
+    # in metres, which is what the field is normally read as.
+    "geopotential_pl": dict(
+        cds_name="geopotential",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        era5land=False,
+        pressure_level=True,
+        convert=lambda x: x / 9.80665,
+        description="Geopotential height on a pressure level (m)",
+    ),
+    "temperature_pl": dict(
+        cds_name="temperature",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        era5land=False,
+        pressure_level=True,
+        convert=lambda x: x - 273.15,
+        description="Air temperature on a pressure level (deg C)",
+    ),
+    "wind_u_pl": dict(
+        cds_name="u_component_of_wind",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        era5land=False,
+        pressure_level=True,
+        convert=lambda x: x,
+        description="U wind component on a pressure level (m/s)",
+    ),
+    "wind_v_pl": dict(
+        cds_name="v_component_of_wind",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        era5land=False,
+        pressure_level=True,
+        convert=lambda x: x,
+        description="V wind component on a pressure level (m/s)",
+    ),
+    "specific_humidity_pl": dict(
+        cds_name="specific_humidity",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        era5land=False,
+        pressure_level=True,
+        convert=lambda x: x * 1000.0,
+        description="Specific humidity on a pressure level (g/kg)",
+    ),
 }
 
 
@@ -399,7 +641,9 @@ def fetch_era5land_raw_hourly(client, var_info, year, month, days, area, out_nc)
 
 
 def fetch_era5(client, var_info, year, month, days, area, out_nc):
-    daily_statistic = "daily_sum" if var_info["accumulated"] else var_info["daily_statistic"]
+    daily_statistic = (
+        "daily_sum" if var_info["accumulated"] else var_info["daily_statistic"]
+    )
     client.retrieve(
         "derived-era5-single-levels-daily-statistics",
         {
@@ -503,7 +747,129 @@ def _arco_select_area(da, area):
     return da.assign_coords(longitude=new_lon).sortby("longitude")
 
 
-def fetch_arco_world_month(ds_full, var_info, year, month, days, world_cache_dir, hourly=False):
+def fetch_monthly_means(client, var_info, year, months, area, out_nc, levels=None):
+    """Fetches monthly means for one variable and one year from the CDS
+    monthly-means products.
+
+    Three different collections share one request shape, selected by what
+    the variable is:
+
+      * pressure-level fields -> reanalysis-era5-pressure-levels-monthly-means,
+        with an explicit `pressure_level` list;
+      * fields ERA5-Land does not model (`era5land=False`) ->
+        reanalysis-era5-single-levels-monthly-means;
+      * everything else -> reanalysis-era5-land-monthly-means, for the same
+        reason the daily path prefers ERA5-Land: its ~9 km grid is better
+        suited to land applications than plain ERA5's ~31 km.
+
+    `time: "00:00"` is not a time of day here. In the monthly-means products
+    the `monthly_averaged_reanalysis` product type publishes one field per
+    calendar month and uses that key as a fixed stamp; the separate
+    `..._by_hour_of_day` product type is the one where the hour means
+    something, and it is not what this module wants.
+
+    Accumulated fields come back as the monthly mean of the daily total,
+    which is how ECMWF publishes them -- not as a monthly sum.
+    """
+    request = {
+        "variable": var_info["cds_name"],
+        "year": str(year),
+        "month": ["%02d" % m for m in months],
+        "time": "00:00",
+        "area": area,
+        "data_format": "netcdf",
+        "download_format": "unarchived",
+    }
+    if var_info.get("pressure_level"):
+        dataset = "reanalysis-era5-pressure-levels-monthly-means"
+        request["product_type"] = "monthly_averaged_reanalysis"
+        request["pressure_level"] = [str(level) for level in levels]
+    elif var_info.get("era5land", True) is False:
+        dataset = "reanalysis-era5-single-levels-monthly-means"
+        request["product_type"] = "monthly_averaged_reanalysis"
+    else:
+        dataset = "reanalysis-era5-land-monthly-means"
+        request["product_type"] = "monthly_averaged_reanalysis"
+    client.retrieve(dataset, request, out_nc)
+
+
+def fetch_year_monthly(
+    clients, var_key, var_info, year, months, area, cache_dir, levels=None
+):
+    """Downloads, or reuses a cached copy of, one variable's monthly means
+    for the calendar months of one year. Returns (path, "monthly").
+
+    One request per (variable, year) rather than per (variable, month): the
+    monthly-means products accept a month list, the response for a small area
+    is tiny, and CDS queues each request separately, so asking once a year
+    rather than once a month cuts the queue wait by about twelve.
+    """
+    level_tag = ""
+    if levels:
+        level_tag = "_pl" + "-".join(str(level) for level in levels)
+    cache = os.path.join(cache_dir, "%s_%04d%s_monthly.nc" % (var_key, year, level_tag))
+    if os.path.exists(cache):
+        return cache, "monthly"
+    fetch_monthly_means(
+        clients["cds"](), var_info, year, months, area, cache, levels=levels
+    )
+    return cache, "monthly"
+
+
+def load_monthly(path, var_info, level=None):
+    """Returns (timestamps, values, lats, lons) for a monthly-means file, in
+    the same shape load_daily() returns, with one entry per calendar month.
+
+    `level` selects one pressure level out of a multi-level response; the
+    file holds every level that was requested, so the caller reads it once
+    per level rather than downloading once per level.
+    """
+    import xarray as xr
+
+    ds = xr.open_dataset(path)
+    da = ds[list(ds.data_vars)[0]]
+    time_dim = "valid_time" if "valid_time" in da.dims else "time"
+
+    if level is not None:
+        level_dim = next(
+            (d for d in ("pressure_level", "level", "isobaricInhPa") if d in da.dims),
+            None,
+        )
+        if level_dim is None:
+            gs.fatal(
+                "No pressure-level dimension in %s -- cannot select level %s"
+                % (path, level)
+            )
+        da = da.sel({level_dim: level})
+
+    timestamps, values = [], []
+    for index in range(da.sizes[time_dim]):
+        slice_ = da.isel({time_dim: index})
+        stamp = np.datetime64(slice_[time_dim].values, "s").astype(object)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+        # Monthly means are stamped on the first of the month.
+        timestamps.append(stamp.replace(day=1, hour=0, minute=0, second=0))
+        values.append(np.asarray(slice_.values, dtype="float64"))
+
+    lats = ds["latitude"].values if "latitude" in ds else ds["lat"].values
+    lons = ds["longitude"].values if "longitude" in ds else ds["lon"].values
+    return timestamps, values, lats, lons
+
+
+def year_chunks(start_date, end_date):
+    """Yields (year, [months]) covering [start_date, end_date] inclusive."""
+    year = start_date.year
+    while year <= end_date.year:
+        first = start_date.month if year == start_date.year else 1
+        last = end_date.month if year == end_date.year else 12
+        yield year, list(range(first, last + 1))
+        year += 1
+
+
+def fetch_arco_world_month(
+    ds_full, var_info, year, month, days, world_cache_dir, hourly=False
+):
     """Fetches (unless already cached) one variable's FULL-GLOBE data
     (daily-reduced, or genuinely hourly if `hourly=True`) for one
     calendar month straight out of the ARCO-ERA5 Zarr store, and caches
@@ -579,7 +945,11 @@ def fetch_arco_world_month(ds_full, var_info, year, month, days, world_cache_dir
     month_end_excl = month_start + np.timedelta64(n_days, "D")
 
     base_tag = "%s_%s_%04d%02d%s" % (
-        varname, reduction, year, month, "_hourly" if hourly else "",
+        varname,
+        reduction,
+        year,
+        month,
+        "_hourly" if hourly else "",
     )
     final_nc = os.path.join(world_cache_dir, base_tag + ".nc")
     era5t_nc = os.path.join(world_cache_dir, base_tag + "_era5t.nc")
@@ -625,7 +995,9 @@ def fetch_arco_world_month(ds_full, var_info, year, month, days, world_cache_dir
     elif var_info["accumulated"]:
         hourly_vals = _deaccumulate_hourly(da, "time", ECMWF_CYCLE_RESET_HOURS)
         result = hourly_vals.resample(time="1D").sum()
-        result = result.sel(time=slice(month_start, month_end_excl - np.timedelta64(1, "D")))
+        result = result.sel(
+            time=slice(month_start, month_end_excl - np.timedelta64(1, "D"))
+        )
     else:
         stat_fn = {
             "daily_mean": lambda r: r.mean(),
@@ -633,7 +1005,9 @@ def fetch_arco_world_month(ds_full, var_info, year, month, days, world_cache_dir
             "daily_maximum": lambda r: r.max(),
         }[var_info["daily_statistic"]]
         result = stat_fn(da.resample(time="1D"))
-        result = result.sel(time=slice(month_start, month_end_excl - np.timedelta64(1, "D")))
+        result = result.sel(
+            time=slice(month_start, month_end_excl - np.timedelta64(1, "D"))
+        )
 
     result.name = varname
 
@@ -654,7 +1028,9 @@ def fetch_arco_world_month(ds_full, var_info, year, month, days, world_cache_dir
     return world_nc
 
 
-def fetch_arco(ds_full, var_info, year, month, days, area, out_nc, world_cache_dir, hourly=False):
+def fetch_arco(
+    ds_full, var_info, year, month, days, area, out_nc, world_cache_dir, hourly=False
+):
     """Crops the permanently-cached full-world month for this variable
     (see fetch_arco_world_month()) to `area`, writing the small result
     to out_nc in the same daily-resolution shape (or hourly, if
@@ -674,8 +1050,18 @@ def fetch_arco(ds_full, var_info, year, month, days, area, out_nc, world_cache_d
 
 
 def fetch_month(
-    clients, var_key, var_info, year, month, days, area, cache_dir, force_era5, use_arco,
-    world_cache_dir, hourly=False,
+    clients,
+    var_key,
+    var_info,
+    year,
+    month,
+    days,
+    area,
+    cache_dir,
+    force_era5,
+    use_arco,
+    world_cache_dir,
+    hourly=False,
 ):
     """Downloads (or reuses a cached copy of) one variable's data for one
     calendar month, trying ERA5-Land first unless force_era5, then either
@@ -696,6 +1082,11 @@ def fetch_month(
     cache_land = os.path.join(cache_dir, tag + "_era5land.nc")
     cache_era5 = os.path.join(cache_dir, tag + ("_arco.nc" if use_arco else "_era5.nc"))
     fallback_source = "arco" if use_arco else "era5"
+
+    # Some fields have no ERA5-Land counterpart at all (mean sea level
+    # pressure, the invariant masks): skip that tier outright rather than
+    # letting every chunk fail and warn.
+    force_era5 = force_era5 or var_info.get("era5land", True) is False
 
     if not force_era5 and os.path.exists(cache_land):
         return cache_land, "era5land"
@@ -735,8 +1126,15 @@ def fetch_month(
             return cache_gap, "arco_gap_cds"
         try:
             fetch_arco(
-                clients["arco"](), var_info, year, month, days, area, cache_era5,
-                world_cache_dir, hourly=hourly,
+                clients["arco"](),
+                var_info,
+                year,
+                month,
+                days,
+                area,
+                cache_era5,
+                world_cache_dir,
+                hourly=hourly,
             )
             return cache_era5, fallback_source
         except ArcoDataUnavailable as e:
@@ -754,13 +1152,19 @@ def fetch_month(
                 "not exactly match what ARCO eventually ingests" % e
             )
             if hourly:
-                fetch_era5_raw_hourly(clients["cds"](), var_info, year, month, days, area, cache_gap)
+                fetch_era5_raw_hourly(
+                    clients["cds"](), var_info, year, month, days, area, cache_gap
+                )
             else:
-                fetch_era5(clients["cds"](), var_info, year, month, days, area, cache_gap)
+                fetch_era5(
+                    clients["cds"](), var_info, year, month, days, area, cache_gap
+                )
             return cache_gap, "arco_gap_cds"
     else:
         if hourly:
-            fetch_era5_raw_hourly(clients["cds"](), var_info, year, month, days, area, cache_era5)
+            fetch_era5_raw_hourly(
+                clients["cds"](), var_info, year, month, days, area, cache_era5
+            )
         else:
             fetch_era5(clients["cds"](), var_info, year, month, days, area, cache_era5)
     return cache_era5, fallback_source
@@ -800,9 +1204,7 @@ def load_daily(path, var_info, source, hourly=False):
         # month chunks don't fetch across their own boundary -- that
         # day's total is undercounted by about one hour's worth of
         # accumulation, not the full day.
-        shifted = da.assign_coords(
-            {time_dim: da[time_dim] - np.timedelta64(1, "h")}
-        )
+        shifted = da.assign_coords({time_dim: da[time_dim] - np.timedelta64(1, "h")})
         da = shifted.resample({time_dim: "1D"}).last()
         # the first group is always a spurious single leftover hour
         # (raw hour 00:00 on day 1 of this month's own file, shifted
@@ -948,6 +1350,35 @@ def main():
     force_era5 = bool(flags["e"])
     use_arco = not bool(flags["c"])
     hourly = bool(flags["h"])
+    monthly = bool(flags["m"])
+
+    if monthly and hourly:
+        gs.fatal("-m (monthly means) and -h (hourly) are mutually exclusive")
+
+    levels = []
+    if options["pressure_levels"]:
+        levels = sorted({int(v) for v in options["pressure_levels"].split(",")})
+    pl_keys = [k for k in var_keys if VARIABLES[k].get("pressure_level")]
+    if pl_keys and not levels:
+        gs.fatal("pressure_levels= is required for %s" % ", ".join(pl_keys))
+    if pl_keys and not monthly:
+        # ARCO-ERA5 stores pressure-level data in whole-globe, all-37-level
+        # chunks of about 154 MB per single hour, so neither an area nor a
+        # level subset reduces what has to be transferred; CDS serves the
+        # daily/hourly pressure-level products without an area-efficient
+        # monthly reduction. Fail loudly rather than start a download that
+        # cannot finish.
+        gs.fatal(
+            "Pressure-level variables (%s) are available only in monthly "
+            "mode: pass the -m flag" % ", ".join(pl_keys)
+        )
+    if levels and not pl_keys:
+        gs.warning("pressure_levels= given with no *_pl variable -- ignored")
+    if monthly:
+        gs.message(
+            "Monthly means mode: reading the CDS monthly-means products "
+            "(needs ~/.cdsapirc)"
+        )
 
     # Bounds for filtering loaded timestamps against [start_date,
     # end_date]: daily-mode timestamps compare as plain dates; hourly
@@ -978,42 +1409,94 @@ def main():
 
     clients = {"cds": get_cds, "arco": get_arco}
 
+    # One job per (variable, level); a non-pressure-level variable has a
+    # single job with level None, so both cases share one loop below.
+    jobs = []
     for var_key in var_keys:
+        if VARIABLES[var_key].get("pressure_level"):
+            jobs.extend((var_key, level) for level in levels)
+        else:
+            jobs.append((var_key, None))
+
+    for job_index, (var_key, level) in enumerate(jobs):
         var_info = VARIABLES[var_key]
         all_timestamps = []
         all_values = []
         lats = lons = None
         sources_used = set()
+        gs.percent(job_index, len(jobs), 1)
 
-        for year, month, days in month_chunks(start_date, end_date):
-            path, source = fetch_month(
-                clients, var_key, var_info, year, month, days, area, cache_dir,
-                force_era5, use_arco, world_cache_dir, hourly=hourly,
-            )
-            sources_used.add(source)
-            timestamps, values, lats, lons = load_daily(path, var_info, source, hourly=hourly)
-            for t, v in zip(timestamps, values):
-                t_cmp = t if hourly else t.date()
-                if start_bound <= t_cmp <= end_bound:
-                    all_timestamps.append(t)
-                    all_values.append(var_info["convert"](v))
+        if monthly:
+            for year, months in year_chunks(start_date, end_date):
+                path, source = fetch_year_monthly(
+                    clients,
+                    var_key,
+                    var_info,
+                    year,
+                    months,
+                    area,
+                    cache_dir,
+                    levels=levels if level is not None else None,
+                )
+                sources_used.add(source)
+                timestamps, values, lats, lons = load_monthly(
+                    path, var_info, level=level
+                )
+                for t, v in zip(timestamps, values):
+                    if start_date <= t.date() <= end_date:
+                        all_timestamps.append(t)
+                        all_values.append(var_info["convert"](v))
+        else:
+            for year, month, days in month_chunks(start_date, end_date):
+                path, source = fetch_month(
+                    clients,
+                    var_key,
+                    var_info,
+                    year,
+                    month,
+                    days,
+                    area,
+                    cache_dir,
+                    force_era5,
+                    use_arco,
+                    world_cache_dir,
+                    hourly=hourly,
+                )
+                sources_used.add(source)
+                timestamps, values, lats, lons = load_daily(
+                    path, var_info, source, hourly=hourly
+                )
+                for t, v in zip(timestamps, values):
+                    t_cmp = t if hourly else t.date()
+                    if start_bound <= t_cmp <= end_bound:
+                        all_timestamps.append(t)
+                        all_values.append(var_info["convert"](v))
 
         order = sorted(range(len(all_timestamps)), key=lambda i: all_timestamps[i])
         all_timestamps = [all_timestamps[i] for i in order]
         all_values = [all_values[i] for i in order]
 
-        strds = "%s_%s" % (options["output_prefix"], var_key)
+        if level is None:
+            strds = "%s_%s" % (options["output_prefix"], var_key)
+            title = "ERA5(-Land) %s" % var_key
+            description = var_info["description"]
+        else:
+            strds = "%s_%s_%d" % (options["output_prefix"], var_key, level)
+            title = "ERA5 %s at %d hPa" % (var_key, level)
+            description = "%s, %d hPa" % (var_info["description"], level)
         gs.run_command(
             "t.create",
             output=strds,
             type="strds",
             temporaltype="absolute",
-            title="ERA5(-Land) %s" % var_key,
-            description=var_info["description"],
+            title=title,
+            description=description,
             overwrite=True,
         )
 
-        if "era5land" in sources_used:
+        if "monthly" in sources_used:
+            fallback_res_deg = NATIVE_RESOLUTION_DEG["monthly"]
+        elif "era5land" in sources_used:
             fallback_res_deg = NATIVE_RESOLUTION_DEG["era5land"]
         elif "arco" in sources_used:
             fallback_res_deg = NATIVE_RESOLUTION_DEG["arco"]
@@ -1021,7 +1504,12 @@ def main():
             fallback_res_deg = NATIVE_RESOLUTION_DEG["era5"]
 
         raster_names = []
-        name_fmt = "%Y%m%d%H" if hourly else "%Y%m%d"
+        if hourly:
+            name_fmt = "%Y%m%d%H"
+        elif monthly:
+            name_fmt = "%Y%m"
+        else:
+            name_fmt = "%Y%m%d"
         for t, v in zip(all_timestamps, all_values):
             base = "%s_%s" % (strds, t.strftime(name_fmt))
             tif = os.path.join(cache_dir, base + ".tif")
@@ -1035,6 +1523,8 @@ def main():
 
         if raster_names:
             register_fmt = "%Y-%m-%d %H:%M:%S" if hourly else "%Y-%m-%d"
+            if monthly:
+                register_fmt = "%Y-%m-%d"
             maps_file = os.path.join(cache_dir, "%s_register.txt" % strds)
             with open(maps_file, "w") as f:
                 for base, t in raster_names:
@@ -1046,13 +1536,18 @@ def main():
         # g.remove them on exit.
         del TMP_RASTERS[:]
 
+        if hourly:
+            unit = "hours"
+        elif monthly:
+            unit = "months"
+        else:
+            unit = "days"
         gs.message(
             "Wrote %d %s to STRDS <%s> (sources used: %s)"
-            % (
-                len(raster_names), "hours" if hourly else "days", strds,
-                ", ".join(sorted(sources_used)),
-            )
+            % (len(raster_names), unit, strds, ", ".join(sorted(sources_used)))
         )
+
+    gs.percent(1, 1, 1)
 
 
 if __name__ == "__main__":

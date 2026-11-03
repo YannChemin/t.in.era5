@@ -10,8 +10,9 @@ variable.
 
 **t.in.era5**\
 **t.in.era5 --help**\
-**t.in.era5** [**-e**] [**-c**] [**-h**] **variables**=*string*[,*string*,...]
-**start**=*string* **end**=*string* [**area**=*north,west,south,east*]
+**t.in.era5** [**-e**] [**-c**] [**-m**] [**-h**] **variables**=*string*[,*string*,...]
+**start**=*string* **end**=*string* [**pressure_levels**=*integer*[,*integer*,...]]
+[**area**=*north,west,south,east*]
 **output_prefix**=*string* [**cache_dir**=*name*]
 [**arco_world_cache**=*name*]
 
@@ -26,6 +27,12 @@ entirely).
 plain-ERA5 tier. Requires a working `~/.cdsapirc` for that tier too. By
 default that tier reads the public, no-login ARCO-ERA5 Zarr archive
 instead.
+
+**-m**
+&nbsp;&nbsp;&nbsp;&nbsp;Monthly means instead of daily -- one raster per calendar
+month, read from the CDS monthly-means products. Requires a working
+`~/.cdsapirc`. This is the only mode that supports pressure levels; see
+[MONTHLY MEANS](#monthly-means--m) below. Mutually exclusive with **-h**.
 
 **-h**
 &nbsp;&nbsp;&nbsp;&nbsp;Hourly output instead of daily -- one raster per hour
@@ -271,6 +278,72 @@ key, mirroring `fetch_era5()`'s own existing single-levels request;
 `fetch_era5land_raw_hourly()` correctly does NOT, since ERA5-Land has
 no such family/product-type distinction to make.
 
+## MONTHLY MEANS (-m)
+
+With **-m** the module reads the CDS monthly-means products instead of
+reducing daily or hourly data locally, and writes one raster per calendar
+month, stamped on the first of the month.
+
+Three collections are used, chosen per variable:
+
+| variable kind | CDS collection |
+|---|---|
+| pressure-level (`*_pl`) | `reanalysis-era5-pressure-levels-monthly-means` |
+| no ERA5-Land counterpart | `reanalysis-era5-single-levels-monthly-means` |
+| everything else | `reanalysis-era5-land-monthly-means` |
+
+All three use `product_type: monthly_averaged_reanalysis`. One request is
+issued per variable and **year**, not per month: the products accept a month
+list, a small area returns a tiny response, and CDS queues each request
+separately, so asking once a year rather than once a month cuts the queue
+wait by about twelve.
+
+Accumulated fields (precipitation, evaporation, radiation, snowfall,
+snowmelt, latent heat flux) come back as the **monthly mean of the daily
+total**, which is how ECMWF publishes them -- not as a monthly sum. Multiply
+by the number of days in the month for a monthly total.
+
+**-m** requires `~/.cdsapirc`: ARCO-ERA5 has no monthly product, and
+reducing its hourly data locally would mean transferring every hour of the
+period (see below).
+
+## PRESSURE LEVELS
+
+The five `*_pl` variables -- `geopotential_pl`, `temperature_pl`,
+`wind_u_pl`, `wind_v_pl` and `specific_humidity_pl` -- are fields above the
+surface and need **pressure_levels** to say which levels to fetch, in hPa.
+Each variable and level becomes its own STRDS, named
+`<output_prefix>_<variable>_<level>`.
+
+The 37 levels ERA5 publishes are offered: 1, 2, 3, 5, 7, 10, 20, 30, 50, 70,
+100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500, 550, 600, 650,
+700, 750, 775, 800, 825, 850, 875, 900, 925, 950, 975 and 1000.
+
+`geopotential_pl` is divided by standard gravity (9.80665 m/s2) and reported
+as geopotential **height in metres**, which is how the field is normally
+read.
+
+### Why pressure levels need -m
+
+ERA5-Land is a land-surface rerun and models nothing above the surface, so
+that tier never applies. ARCO-ERA5 does carry all 37 levels, but stores them
+in chunks spanning the whole globe and every level for a single hour:
+
+| field | chunk shape | one chunk |
+|---|---|---|
+| pressure-level (e.g. `temperature`) | (1 hour, 37 levels, 721, 1440) | ~154 MB |
+| single-level (e.g. `mean_sea_level_pressure`) | (1 hour, 721, 1440) | ~4 MB |
+
+Neither an area subset nor a level subset reduces what must be transferred,
+because both are smaller than one chunk. A single hour of one pressure-level
+variable therefore costs about 154 MB, and any multi-year request becomes
+impractical -- roughly 250 GB for one hour per month over 2000--2026 for five
+variables, for data that the CDS monthly-means product delivers, already
+area- and level-subset, in megabytes.
+
+Requesting a `*_pl` variable without **-m** is therefore refused outright
+rather than started and left to fail.
+
 ## VARIABLES
 
 | key | CDS variable | native units | converted to |
@@ -286,6 +359,43 @@ no such family/product-type distinction to make.
 | `wind_v` | 10m_v_component_of_wind | m/s | m/s |
 | `surface_pressure` | surface_pressure | Pa | kPa |
 | `snowfall` | snowfall | m (accum.) | mm/d |
+| `mean_sea_level_pressure` | mean_sea_level_pressure | Pa | kPa |
+| `snow_depth` | snow_depth | m w.e. | mm w.e. |
+| `snowmelt` | snowmelt | m (accum.) | mm/d |
+| `latent_heat_flux` | surface_latent_heat_flux | J/m2 (accum.) | MJ/m2/d |
+| `net_solar_radiation` | surface_net_solar_radiation | J/m2 (accum.) | MJ/m2/d |
+| `net_thermal_radiation` | surface_net_thermal_radiation | J/m2 (accum.) | MJ/m2/d |
+| `clear_sky_solar_radiation` | surface_solar_radiation_downward_clear_sky | J/m2 (accum.) | MJ/m2/d |
+| `land_sea_mask` | land_sea_mask | fraction | fraction |
+| `soil_type` | soil_type | class 1-7 | class 1-7 |
+| `soil_water_1`..`_4` | volumetric_soil_water_layer_1..4 | m3/m3 | m3/m3 |
+| `soil_temperature_1`..`_4` | soil_temperature_level_1..4 | K | deg C |
+
+Soil layers follow ERA5's four-layer scheme, shared with ERA5-Land:
+layer 1 is 0--7 cm, layer 2 is 7--28 cm, layer 3 is 28--100 cm and layer 4 is
+100--289 cm.
+
+`mean_sea_level_pressure`, `land_sea_mask`, `soil_type` and
+`clear_sky_solar_radiation` have no ERA5-Land counterpart -- ERA5-Land is a
+land-surface rerun driven by ERA5's atmosphere -- so the ERA5-Land tier is
+skipped for them outright rather than attempted and warned about on every
+chunk.
+
+`land_sea_mask` and `soil_type` are invariant fields: they are returned for
+every requested timestamp, with the same values each time.
+
+### Pressure-level variables
+
+Require **pressure_levels** and **-m**; see
+[PRESSURE LEVELS](#pressure-levels) above.
+
+| key | CDS variable | native units | converted to |
+|---|---|---|---|
+| `geopotential_pl` | geopotential | m2/s2 | m (geopotential height) |
+| `temperature_pl` | temperature | K | deg C |
+| `wind_u_pl` | u_component_of_wind | m/s | m/s |
+| `wind_v_pl` | v_component_of_wind | m/s | m/s |
+| `specific_humidity_pl` | specific_humidity | kg/kg | g/kg |
 
 ## CDS ACCOUNT SETUP
 
@@ -333,6 +443,30 @@ t.in.era5 -h variables=precipitation start=2001-06-01 end=2001-06-07 \
   output_prefix=karkheh_hourly cache_dir=$HOME/era5_cache
 # -> karkheh_hourly_precipitation, one raster per hour (168 maps for
 #    this 7-day window instead of 7)
+```
+
+Monthly means, as a foundation model or a climate-normals workflow
+usually wants them:
+
+```sh
+t.in.era5 -m variables=temperature,precipitation,soil_water_1,soil_temperature_1 \
+  start=2000-01-01 end=2020-12-31 \
+  output_prefix=mleiha cache_dir=$HOME/era5_cache
+# -> mleiha_temperature, ... one raster per calendar month (252 maps)
+```
+
+Pressure-level fields on the 13 levels used by biodiversity and weather
+foundation models, which need **-m**:
+
+```sh
+t.in.era5 -m \
+  variables=geopotential_pl,temperature_pl,wind_u_pl,wind_v_pl,specific_humidity_pl \
+  pressure_levels=50,100,150,200,250,300,400,500,600,700,850,925,1000 \
+  start=2000-01-01 end=2020-06-30 \
+  area=25.46,55.29,24.74,56.55 \
+  output_prefix=mleiha cache_dir=$HOME/era5_cache
+# -> 5 variables x 13 levels = 65 STRDS, named e.g. mleiha_temperature_pl_850,
+#    each with one raster per calendar month
 ```
 
 ## SEE ALSO
