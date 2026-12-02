@@ -17,13 +17,27 @@ default: script venv
 VENV_DIR = $(ETC)/$(PGM)/venv
 VENV_STAMP = $(VENV_DIR)/.requirements-installed
 
+# An old venv is always deleted first, never updated in place: package files
+# of two versions side by side break the imports. `venv --clear` empties the
+# one in the build tree; remove-installed-venv deletes the installed one, as
+# Script.make's `install:` rule only copies over it. Without a complete new
+# venv, the installed one is left alone.
+
 venv: $(VENV_STAMP)
 
 $(VENV_STAMP): requirements.txt
 	@mkdir -p $(ETC)/$(PGM)
-	python3 -m venv $(VENV_DIR)
+	python3 -m venv --clear $(VENV_DIR)
 	$(VENV_DIR)/bin/pip install --quiet --upgrade pip
 	$(VENV_DIR)/bin/pip install --quiet -r requirements.txt
 	touch $@
 
-.PHONY: venv
+install: remove-installed-venv
+
+remove-installed-venv:
+	@if [ -f "$(VENV_STAMP)" ] && [ -n "$(INST_DIR)" ] && \
+	    [ "$(INST_DIR)" != "$(ARCH_DISTDIR)" ] ; then \
+		rm -rf "$(INST_DIR)/etc/$(PGM)/venv" ; \
+	fi
+
+.PHONY: venv remove-installed-venv

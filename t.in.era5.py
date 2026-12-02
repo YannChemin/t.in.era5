@@ -36,7 +36,7 @@
 # % type: string
 # % multiple: yes
 # % required: yes
-# % options: precipitation,temperature,temperature_min,temperature_max,dewpoint_temperature,potential_evaporation,solar_radiation,wind_u,wind_v,surface_pressure,snowfall,mean_sea_level_pressure,snow_depth,snowmelt,latent_heat_flux,net_solar_radiation,net_thermal_radiation,clear_sky_solar_radiation,land_sea_mask,soil_type,soil_water_1,soil_water_2,soil_water_3,soil_water_4,soil_temperature_1,soil_temperature_2,soil_temperature_3,soil_temperature_4,geopotential_pl,temperature_pl,wind_u_pl,wind_v_pl,specific_humidity_pl
+# % options: precipitation,temperature,temperature_min,temperature_max,dewpoint_temperature,potential_evaporation,solar_radiation,wind_u,wind_v,surface_pressure,snowfall,mean_sea_level_pressure,snow_depth,snowmelt,latent_heat_flux,net_solar_radiation,net_thermal_radiation,clear_sky_solar_radiation,land_sea_mask,soil_type,surface_geopotential,convective_snowfall_rate,soil_water_1,soil_water_2,soil_water_3,soil_water_4,soil_temperature_1,soil_temperature_2,soil_temperature_3,soil_temperature_4,geopotential_pl,temperature_pl,wind_u_pl,wind_v_pl,specific_humidity_pl
 # % description: Climate variables to import, one STRDS per variable (named <output_prefix>_<variable>); the *_pl variables are on pressure levels and need pressure_levels= (one STRDS per variable and level)
 # %end
 # %option
@@ -102,6 +102,7 @@
 
 import atexit
 import calendar
+import hashlib
 import datetime
 import glob
 import os
@@ -327,12 +328,14 @@ def _arco_availability(ds_full, month_end_excl):
 VARIABLES = {
     "precipitation": dict(
         cds_name="total_precipitation",
+        cds_short="tp",
         accumulated=True,
         convert=lambda x: x * 1000.0,  # m -> mm
         description="Total precipitation, daily sum (mm/d)",
     ),
     "temperature": dict(
         cds_name="2m_temperature",
+        cds_short="t2m",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x - 273.15,  # K -> degC
@@ -340,6 +343,7 @@ VARIABLES = {
     ),
     "temperature_min": dict(
         cds_name="2m_temperature",
+        cds_short="t2m",
         accumulated=False,
         daily_statistic="daily_minimum",
         convert=lambda x: x - 273.15,
@@ -347,6 +351,7 @@ VARIABLES = {
     ),
     "temperature_max": dict(
         cds_name="2m_temperature",
+        cds_short="t2m",
         accumulated=False,
         daily_statistic="daily_maximum",
         convert=lambda x: x - 273.15,
@@ -354,6 +359,7 @@ VARIABLES = {
     ),
     "dewpoint_temperature": dict(
         cds_name="2m_dewpoint_temperature",
+        cds_short="d2m",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x - 273.15,
@@ -361,6 +367,7 @@ VARIABLES = {
     ),
     "potential_evaporation": dict(
         cds_name="potential_evaporation",
+        cds_short="pev",
         accumulated=True,
         # ERA5(-Land) potential_evaporation is negative-down (loss);
         # take the magnitude and convert m -> mm.
@@ -369,12 +376,14 @@ VARIABLES = {
     ),
     "solar_radiation": dict(
         cds_name="surface_solar_radiation_downwards",
+        cds_short="ssrd",
         accumulated=True,
         convert=lambda x: x / 1.0e6,  # J/m2 -> MJ/m2
         description="Surface solar radiation downwards, daily sum (MJ/m2/d)",
     ),
     "wind_u": dict(
         cds_name="10m_u_component_of_wind",
+        cds_short="u10",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x,
@@ -382,6 +391,7 @@ VARIABLES = {
     ),
     "wind_v": dict(
         cds_name="10m_v_component_of_wind",
+        cds_short="v10",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x,
@@ -389,6 +399,7 @@ VARIABLES = {
     ),
     "surface_pressure": dict(
         cds_name="surface_pressure",
+        cds_short="sp",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x / 1000.0,  # Pa -> kPa
@@ -396,6 +407,7 @@ VARIABLES = {
     ),
     "snowfall": dict(
         cds_name="snowfall",
+        cds_short="sf",
         accumulated=True,
         convert=lambda x: x * 1000.0,  # m (of water equiv.) -> mm
         description="Snowfall, daily sum (mm/d water equivalent)",
@@ -408,6 +420,7 @@ VARIABLES = {
     # invariant fields of the plain-ERA5 grid.
     "mean_sea_level_pressure": dict(
         cds_name="mean_sea_level_pressure",
+        cds_short="msl",
         accumulated=False,
         daily_statistic="daily_mean",
         era5land=False,
@@ -416,6 +429,7 @@ VARIABLES = {
     ),
     "land_sea_mask": dict(
         cds_name="land_sea_mask",
+        cds_short="lsm",
         accumulated=False,
         daily_statistic="daily_mean",
         era5land=False,
@@ -425,6 +439,7 @@ VARIABLES = {
     ),
     "soil_type": dict(
         cds_name="soil_type",
+        cds_short="slt",
         accumulated=False,
         daily_statistic="daily_mean",
         era5land=False,
@@ -434,6 +449,7 @@ VARIABLES = {
     ),
     "snow_depth": dict(
         cds_name="snow_depth",
+        cds_short="sd",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x * 1000.0,  # m of water equivalent -> mm
@@ -441,38 +457,63 @@ VARIABLES = {
     ),
     "snowmelt": dict(
         cds_name="snowmelt",
+        cds_short="smlt",
         accumulated=True,
         convert=lambda x: x * 1000.0,  # m -> mm
         description="Snowmelt, daily sum (mm/d water equivalent)",
     ),
     "latent_heat_flux": dict(
         cds_name="surface_latent_heat_flux",
+        cds_short="slhf",
         accumulated=True,
         convert=lambda x: x / 1.0e6,  # J/m2 -> MJ/m2
         description="Surface latent heat flux, daily sum (MJ/m2/d)",
     ),
     "net_solar_radiation": dict(
         cds_name="surface_net_solar_radiation",
+        cds_short="ssr",
         accumulated=True,
         convert=lambda x: x / 1.0e6,
         description="Surface net solar radiation, daily sum (MJ/m2/d)",
     ),
     "net_thermal_radiation": dict(
         cds_name="surface_net_thermal_radiation",
+        cds_short="str",
         accumulated=True,
         convert=lambda x: x / 1.0e6,
         description="Surface net thermal radiation, daily sum (MJ/m2/d)",
     ),
     "clear_sky_solar_radiation": dict(
         cds_name="surface_solar_radiation_downward_clear_sky",
+        cds_short="ssrdc",
         accumulated=True,
         era5land=False,
         convert=lambda x: x / 1.0e6,
         description="Clear-sky surface solar radiation downwards, daily sum (MJ/m2/d)",
     ),
+    "surface_geopotential": dict(
+        cds_name="geopotential",
+        cds_short="z",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        era5land=False,
+        static=True,
+        convert=lambda x: x / 9.80665,  # m2/s2 -> m, i.e. model orography
+        description="Surface geopotential as orography height (m)",
+    ),
+    "convective_snowfall_rate": dict(
+        cds_name="convective_snowfall_rate_water_equivalent",
+        cds_short="csfr",
+        accumulated=False,
+        daily_statistic="daily_mean",
+        era5land=False,
+        convert=lambda x: x * 3600.0,  # kg/m2/s -> mm/h water equivalent
+        description="Convective snowfall rate (mm/h water equivalent)",
+    ),
     # --- Soil layers (ERA5 and ERA5-Land share the same four-layer scheme) ---
     "soil_water_1": dict(
         cds_name="volumetric_soil_water_layer_1",
+        cds_short="swvl1",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x,
@@ -480,6 +521,7 @@ VARIABLES = {
     ),
     "soil_water_2": dict(
         cds_name="volumetric_soil_water_layer_2",
+        cds_short="swvl2",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x,
@@ -487,6 +529,7 @@ VARIABLES = {
     ),
     "soil_water_3": dict(
         cds_name="volumetric_soil_water_layer_3",
+        cds_short="swvl3",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x,
@@ -494,6 +537,7 @@ VARIABLES = {
     ),
     "soil_water_4": dict(
         cds_name="volumetric_soil_water_layer_4",
+        cds_short="swvl4",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x,
@@ -501,6 +545,7 @@ VARIABLES = {
     ),
     "soil_temperature_1": dict(
         cds_name="soil_temperature_level_1",
+        cds_short="stl1",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x - 273.15,  # K -> degC
@@ -508,6 +553,7 @@ VARIABLES = {
     ),
     "soil_temperature_2": dict(
         cds_name="soil_temperature_level_2",
+        cds_short="stl2",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x - 273.15,  # K -> degC
@@ -515,6 +561,7 @@ VARIABLES = {
     ),
     "soil_temperature_3": dict(
         cds_name="soil_temperature_level_3",
+        cds_short="stl3",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x - 273.15,  # K -> degC
@@ -522,6 +569,7 @@ VARIABLES = {
     ),
     "soil_temperature_4": dict(
         cds_name="soil_temperature_level_4",
+        cds_short="stl4",
         accumulated=False,
         daily_statistic="daily_mean",
         convert=lambda x: x - 273.15,  # K -> degC
@@ -534,6 +582,7 @@ VARIABLES = {
     # in metres, which is what the field is normally read as.
     "geopotential_pl": dict(
         cds_name="geopotential",
+        cds_short="z",
         accumulated=False,
         daily_statistic="daily_mean",
         era5land=False,
@@ -543,6 +592,7 @@ VARIABLES = {
     ),
     "temperature_pl": dict(
         cds_name="temperature",
+        cds_short="t",
         accumulated=False,
         daily_statistic="daily_mean",
         era5land=False,
@@ -552,6 +602,7 @@ VARIABLES = {
     ),
     "wind_u_pl": dict(
         cds_name="u_component_of_wind",
+        cds_short="u",
         accumulated=False,
         daily_statistic="daily_mean",
         era5land=False,
@@ -561,6 +612,7 @@ VARIABLES = {
     ),
     "wind_v_pl": dict(
         cds_name="v_component_of_wind",
+        cds_short="v",
         accumulated=False,
         daily_statistic="daily_mean",
         era5land=False,
@@ -570,6 +622,7 @@ VARIABLES = {
     ),
     "specific_humidity_pl": dict(
         cds_name="specific_humidity",
+        cds_short="q",
         accumulated=False,
         daily_statistic="daily_mean",
         era5land=False,
@@ -747,20 +800,41 @@ def _arco_select_area(da, area):
     return da.assign_coords(longitude=new_lon).sortby("longitude")
 
 
-def fetch_monthly_means(client, var_info, year, months, area, out_nc, levels=None):
-    """Fetches monthly means for one variable and one year from the CDS
-    monthly-means products.
+def monthly_collection(var_info):
+    """Returns the CDS monthly-means collection one variable belongs to.
 
-    Three different collections share one request shape, selected by what
-    the variable is:
+    Variables sharing a collection can also share a request, which is what
+    makes batching possible: see monthly_groups().
+    """
+    if var_info.get("pressure_level"):
+        return "reanalysis-era5-pressure-levels-monthly-means"
+    if var_info.get("era5land", True) is False:
+        return "reanalysis-era5-single-levels-monthly-means"
+    # Same reason the daily path prefers ERA5-Land: its ~9 km grid suits land
+    # applications better than plain ERA5's ~31 km.
+    return "reanalysis-era5-land-monthly-means"
 
-      * pressure-level fields -> reanalysis-era5-pressure-levels-monthly-means,
-        with an explicit `pressure_level` list;
-      * fields ERA5-Land does not model (`era5land=False`) ->
-        reanalysis-era5-single-levels-monthly-means;
-      * everything else -> reanalysis-era5-land-monthly-means, for the same
-        reason the daily path prefers ERA5-Land: its ~9 km grid is better
-        suited to land applications than plain ERA5's ~31 km.
+
+def monthly_groups(var_keys):
+    """Groups variable keys by the collection they share, preserving order.
+
+    Returns a list of (collection, [var_key, ...]). One CDS request is issued
+    per group and year rather than per variable and year: the monthly-means
+    products accept a variable list, and CDS queues every request separately,
+    so a 27-year fetch of 29 variables drops from 783 queued requests to 54.
+    """
+    groups = {}
+    for key in var_keys:
+        groups.setdefault(monthly_collection(VARIABLES[key]), []).append(key)
+    return list(groups.items())
+
+
+def fetch_monthly_means(client, var_infos, year, months, area, out_nc, levels=None):
+    """Fetches monthly means for a group of variables and one year.
+
+    `var_infos` is a list of VARIABLES entries that all belong to the same
+    collection (see monthly_groups()); they are requested together, because
+    CDS accepts a variable list and queues each request separately.
 
     `time: "00:00"` is not a time of day here. In the monthly-means products
     the `monthly_averaged_reanalysis` product type publishes one field per
@@ -771,63 +845,167 @@ def fetch_monthly_means(client, var_info, year, months, area, out_nc, levels=Non
     Accumulated fields come back as the monthly mean of the daily total,
     which is how ECMWF publishes them -- not as a monthly sum.
     """
+    if not isinstance(var_infos, (list, tuple)):
+        var_infos = [var_infos]
+    dataset = monthly_collection(var_infos[0])
     request = {
-        "variable": var_info["cds_name"],
+        "variable": [info["cds_name"] for info in var_infos],
         "year": str(year),
         "month": ["%02d" % m for m in months],
         "time": "00:00",
         "area": area,
         "data_format": "netcdf",
         "download_format": "unarchived",
+        "product_type": "monthly_averaged_reanalysis",
     }
-    if var_info.get("pressure_level"):
-        dataset = "reanalysis-era5-pressure-levels-monthly-means"
-        request["product_type"] = "monthly_averaged_reanalysis"
+    if var_infos[0].get("pressure_level"):
         request["pressure_level"] = [str(level) for level in levels]
-    elif var_info.get("era5land", True) is False:
-        dataset = "reanalysis-era5-single-levels-monthly-means"
-        request["product_type"] = "monthly_averaged_reanalysis"
-    else:
-        dataset = "reanalysis-era5-land-monthly-means"
-        request["product_type"] = "monthly_averaged_reanalysis"
     client.retrieve(dataset, request, out_nc)
 
 
-def fetch_year_monthly(
-    clients, var_key, var_info, year, months, area, cache_dir, levels=None
-):
-    """Downloads, or reuses a cached copy of, one variable's monthly means
-    for the calendar months of one year. Returns (path, "monthly").
+def fetch_year_monthly(clients, var_keys, year, months, area, cache_dir, levels=None):
+    """Downloads, or reuses a cached copy of, the monthly means for a group
+    of variables sharing one collection, for the calendar months of one year.
+    Returns (path, "monthly").
 
-    One request per (variable, year) rather than per (variable, month): the
-    monthly-means products accept a month list, the response for a small area
-    is tiny, and CDS queues each request separately, so asking once a year
-    rather than once a month cuts the queue wait by about twelve.
+    The cache file holds every variable in the group and, for pressure-level
+    groups, every requested level, so it is keyed on both: a later run asking
+    for a different variable set or level set must not be handed a file that
+    does not contain what it needs.
     """
-    level_tag = ""
-    if levels:
-        level_tag = "_pl" + "-".join(str(level) for level in levels)
-    cache = os.path.join(cache_dir, "%s_%04d%s_monthly.nc" % (var_key, year, level_tag))
+    if isinstance(var_keys, str):
+        var_keys = [var_keys]
+    var_infos = [VARIABLES[key] for key in var_keys]
+    tag = "-".join(sorted(var_keys))
+    if levels and var_infos[0].get("pressure_level"):
+        tag += "_pl" + "-".join(str(level) for level in sorted(levels))
+    # A long variable list would overflow the filename, so a digest stands in
+    # once the readable form grows past what a filesystem comfortably takes.
+    if len(tag) > 120:
+        tag = "%s_%s" % (tag[:80], hashlib.sha1(tag.encode()).hexdigest()[:12])
+    cache = os.path.join(cache_dir, "%s_%04d_monthly.nc" % (tag, year))
     if os.path.exists(cache):
         return cache, "monthly"
     fetch_monthly_means(
-        clients["cds"](), var_info, year, months, area, cache, levels=levels
+        clients["cds"](), var_infos, year, months, area, cache, levels=levels
     )
     return cache, "monthly"
+
+
+def _pick_data_var(ds, var_info):
+    """Finds the DataArray for one variable inside a multi-variable response.
+
+    CDS returns its own short names (t, z, q, swvl1, msl, ...), not the long
+    `cds_name` that was requested, and a batched request therefore comes back
+    with several data variables that must be told apart. A single-variable
+    file is returned as-is, which keeps the un-batched path working whatever
+    the short name turns out to be.
+    """
+    data_vars = [name for name in ds.data_vars if ds[name].ndim >= 3]
+    if len(data_vars) == 1:
+        return ds[data_vars[0]]
+
+    cds_name = var_info["cds_name"]
+    short = var_info.get("cds_short")
+    for name in data_vars:
+        if short and name == short:
+            return ds[name]
+        long_name = str(ds[name].attrs.get("long_name", "")).lower()
+        standard = str(ds[name].attrs.get("standard_name", "")).lower()
+        wanted = cds_name.replace("_", " ").lower()
+        if wanted in (long_name, standard.replace("_", " ")):
+            return ds[name]
+        if cds_name.lower() in (name.lower(), standard):
+            return ds[name]
+    gs.fatal(
+        "Cannot tell which variable in %s is '%s' -- found %s. Give the "
+        "variable a cds_short in VARIABLES." % (path_of(ds), cds_name, data_vars)
+    )
+
+
+def path_of(ds):
+    """Best-effort source path of an open dataset, for error messages."""
+    return getattr(ds, "encoding", {}).get("source", "the downloaded file")
+
+
+def _month_starts(time_coord):
+    """Snaps a monthly time coordinate to the first of each month at 00:00.
+
+    ECMWF stamps monthly means at different hours depending on the field's
+    step type, which is an artefact of how the mean was taken and not a real
+    difference in the period covered.
+    """
+    return time_coord.values.astype("datetime64[M]").astype("datetime64[ns]")
+
+
+def _open_monthly_dataset(path):
+    """Opens a monthly-means download, which may be a NetCDF file or a zip.
+
+    The CDS delivers a single NetCDF when every requested variable belongs to
+    the same internal stream, but a **zip** of one NetCDF per stream when they
+    do not: a request mixing instantaneous, accumulated and mean-rate fields
+    comes back as `data_stream-moda_stepType-avgua.nc`, `...-avgad.nc` and
+    `...-avgid.nc`. The file is still named `.nc`, so the only reliable test is
+    the zip magic number, and xarray otherwise fails with "did not find a match
+    in any of xarray's currently installed IO backends".
+
+    The members share the same grid and cover the same months -- they are split
+    by how ECMWF accumulates the field, not by geometry -- but their time stamps
+    differ by stream: accumulated and mean-rate fields are stamped 06:00 on the
+    first of the month and instantaneous fields 00:00, so a merge on the raw
+    axis fails to align. Each member's axis is therefore snapped to the first of
+    its month at 00:00 before merging, which is the same normalisation
+    load_monthly() applies to every monthly stamp anyway.
+    """
+    import xarray as xr
+
+    with open(path, "rb") as handle:
+        magic = handle.read(4)
+
+    if magic != b"PK\x03\x04":
+        return xr.open_dataset(path)
+
+    import zipfile
+
+    extract_dir = os.path.join(
+        os.path.dirname(path),
+        "_unzipped_" + os.path.basename(path).rsplit(".", 1)[0],
+    )
+    with zipfile.ZipFile(path) as archive:
+        members = [n for n in archive.namelist() if n.lower().endswith(".nc")]
+        if not members:
+            gs.fatal(
+                "Download <%s> is a zip holding no NetCDF member -- found %s"
+                % (path, archive.namelist())
+            )
+        archive.extractall(extract_dir, members=members)
+
+    gs.verbose(
+        "Download <%s> is a zip of %d per-stream NetCDF files; merging them"
+        % (os.path.basename(path), len(members))
+    )
+    datasets = []
+    for member in sorted(members):
+        ds = xr.open_dataset(os.path.join(extract_dir, member))
+        time_dim = "valid_time" if "valid_time" in ds.dims else "time"
+        datasets.append(ds.assign_coords({time_dim: _month_starts(ds[time_dim])}))
+    merged = xr.merge(datasets, compat="override", join="exact")
+    # path_of() reads this for error messages; a merge has no source of its own.
+    merged.encoding["source"] = path
+    return merged
 
 
 def load_monthly(path, var_info, level=None):
     """Returns (timestamps, values, lats, lons) for a monthly-means file, in
     the same shape load_daily() returns, with one entry per calendar month.
 
-    `level` selects one pressure level out of a multi-level response; the
-    file holds every level that was requested, so the caller reads it once
-    per level rather than downloading once per level.
+    The file may hold several variables and several pressure levels, because
+    requests are batched (see fetch_year_monthly()); `var_info` selects the
+    variable and `level` the pressure level, so one download is read once per
+    variable and level rather than fetched once per variable and level.
     """
-    import xarray as xr
-
-    ds = xr.open_dataset(path)
-    da = ds[list(ds.data_vars)[0]]
+    ds = _open_monthly_dataset(path)
+    da = _pick_data_var(ds, var_info)
     time_dim = "valid_time" if "valid_time" in da.dims else "time"
 
     if level is not None:
@@ -1409,6 +1587,20 @@ def main():
 
     clients = {"cds": get_cds, "arco": get_arco}
 
+    # Variables sharing a CDS collection also share a request and therefore a
+    # cache file, so each one is mapped to its whole group: the first job to
+    # need a given (group, year) downloads it, and every later job in that
+    # group reads the same file instead of queueing its own request.
+    group_of = {}
+    if monthly:
+        for _collection, keys in monthly_groups(var_keys):
+            for key in keys:
+                group_of[key] = keys
+        gs.verbose(
+            "Monthly fetch grouped into %d CDS request(s) per year"
+            % len(monthly_groups(var_keys))
+        )
+
     # One job per (variable, level); a non-pressure-level variable has a
     # single job with level None, so both cases share one loop below.
     jobs = []
@@ -1430,8 +1622,7 @@ def main():
             for year, months in year_chunks(start_date, end_date):
                 path, source = fetch_year_monthly(
                     clients,
-                    var_key,
-                    var_info,
+                    group_of[var_key],
                     year,
                     months,
                     area,

@@ -44,7 +44,7 @@ def test_pressure_level_variable_uses_pressure_level_collection(tin, tmp_path):
     out = str(tmp_path / "t.nc")
     tin.fetch_monthly_means(
         client,
-        tin.VARIABLES["temperature_pl"],
+        [tin.VARIABLES["temperature_pl"]],
         2015,
         [1, 2, 3],
         [25.46, 55.29, 24.74, 56.55],
@@ -54,7 +54,7 @@ def test_pressure_level_variable_uses_pressure_level_collection(tin, tmp_path):
     dataset, request, target = client.calls[0]
     assert dataset == "reanalysis-era5-pressure-levels-monthly-means"
     assert request["pressure_level"] == ["850", "500"]
-    assert request["variable"] == "temperature"
+    assert request["variable"] == ["temperature"]
     assert request["product_type"] == "monthly_averaged_reanalysis"
     assert request["month"] == ["01", "02", "03"]
     assert target == out
@@ -64,7 +64,7 @@ def test_variable_without_era5land_uses_single_levels_collection(tin, tmp_path):
     client = RecordingClient()
     tin.fetch_monthly_means(
         client,
-        tin.VARIABLES["mean_sea_level_pressure"],
+        [tin.VARIABLES["mean_sea_level_pressure"]],
         2015,
         [6],
         [25.46, 55.29, 24.74, 56.55],
@@ -79,7 +79,7 @@ def test_land_variable_uses_era5land_collection(tin, tmp_path):
     client = RecordingClient()
     tin.fetch_monthly_means(
         client,
-        tin.VARIABLES["soil_water_1"],
+        [tin.VARIABLES["soil_water_1"]],
         2015,
         [6],
         [25.46, 55.29, 24.74, 56.55],
@@ -87,7 +87,7 @@ def test_land_variable_uses_era5land_collection(tin, tmp_path):
     )
     dataset, request, _ = client.calls[0]
     assert dataset == "reanalysis-era5-land-monthly-means"
-    assert request["variable"] == "volumetric_soil_water_layer_1"
+    assert request["variable"] == ["volumetric_soil_water_layer_1"]
 
 
 def test_every_pressure_level_variable_is_marked_and_has_no_era5land(tin):
@@ -116,51 +116,128 @@ def test_bfm_pressure_levels_are_all_offered(tin):
 
 
 def test_year_monthly_cache_is_keyed_by_levels(tin, tmp_path, monkeypatch):
-    """Two different level sets must not collide in the cache."""
+    """Different level sets, and different variable sets, must not collide."""
     written = []
 
-    def fake_fetch(client, var_info, year, months, area, out_nc, levels=None):
+    def fake_fetch(client, var_infos, year, months, area, out_nc, levels=None):
         written.append(out_nc)
         open(out_nc, "w").close()
 
     monkeypatch.setattr(tin, "fetch_monthly_means", fake_fetch)
     clients = {"cds": lambda: RecordingClient()}
     area = [25.46, 55.29, 24.74, 56.55]
+    cache = str(tmp_path)
 
     tin.fetch_year_monthly(
-        clients,
-        "temperature_pl",
-        tin.VARIABLES["temperature_pl"],
-        2015,
-        [1],
-        area,
-        str(tmp_path),
-        levels=[850],
+        clients, ["temperature_pl"], 2015, [1], area, cache, levels=[850]
     )
     tin.fetch_year_monthly(
-        clients,
-        "temperature_pl",
-        tin.VARIABLES["temperature_pl"],
-        2015,
-        [1],
-        area,
-        str(tmp_path),
-        levels=[500],
+        clients, ["temperature_pl"], 2015, [1], area, cache, levels=[500]
     )
     assert len(written) == 2, "different level sets shared one cache file"
 
-    # Same request again must reuse the cache, not re-download.
+    # The same request again must reuse the cache, not re-download.
+    tin.fetch_year_monthly(
+        clients, ["temperature_pl"], 2015, [1], area, cache, levels=[850]
+    )
+    assert len(written) == 2, "an identical request re-downloaded"
+
+    # A larger variable set must not be handed a smaller set's file: it does
+    # not contain the extra variable.
     tin.fetch_year_monthly(
         clients,
-        "temperature_pl",
-        tin.VARIABLES["temperature_pl"],
+        ["temperature_pl", "wind_u_pl"],
         2015,
         [1],
         area,
-        str(tmp_path),
+        cache,
         levels=[850],
     )
-    assert len(written) == 2
+    assert len(written) == 3, "a larger variable set reused a smaller set's file"
+
+
+def test_monthly_groups_batches_by_collection(tin):
+    """Variables sharing a collection share a request; others do not."""
+    groups = dict(
+        tin.monthly_groups(
+            [
+                "temperature",  # ERA5-Land
+                "soil_water_1",  # ERA5-Land
+                "mean_sea_level_pressure",  # single-levels
+                "land_sea_mask",  # single-levels
+                "temperature_pl",  # pressure-levels
+                "wind_u_pl",  # pressure-levels
+            ]
+        )
+    )
+    assert groups["reanalysis-era5-land-monthly-means"] == [
+        "temperature",
+        "soil_water_1",
+    ]
+    assert groups["reanalysis-era5-single-levels-monthly-means"] == [
+        "mean_sea_level_pressure",
+        "land_sea_mask",
+    ]
+    assert groups["reanalysis-era5-pressure-levels-monthly-means"] == [
+        "temperature_pl",
+        "wind_u_pl",
+    ]
+    assert len(groups) == 3, "a 6-variable fetch must need only 3 requests"
+
+
+def test_batched_request_carries_every_variable(tin, tmp_path):
+    client = RecordingClient()
+    infos = [
+        tin.VARIABLES[k]
+        for k in ("temperature_pl", "wind_u_pl", "specific_humidity_pl")
+    ]
+    tin.fetch_monthly_means(
+        client,
+        infos,
+        2015,
+        [1],
+        [25.46, 55.29, 24.74, 56.55],
+        str(tmp_path / "t.nc"),
+        levels=[850, 500],
+    )
+    _dataset, request, _target = client.calls[0]
+    assert request["variable"] == [
+        "temperature",
+        "u_component_of_wind",
+        "specific_humidity",
+    ]
+    assert request["pressure_level"] == ["850", "500"]
+
+
+def test_every_variable_has_a_short_name(tin):
+    """_pick_data_var needs a short name to tell batched variables apart."""
+    missing = [k for k, v in tin.VARIABLES.items() if not v.get("cds_short")]
+    assert not missing, f"no cds_short for: {missing}"
+
+
+def test_pick_data_var_selects_by_short_name(tin, tmp_path):
+    """A batched response holds several variables; the right one must be read."""
+    times = [np.datetime64("2015-01-01T00:00:00")]
+    lats, lons = np.array([25.4, 25.3]), np.array([55.4, 55.5])
+    coords = dict(valid_time=times, latitude=lats, longitude=lons)
+    dims = ("valid_time", "latitude", "longitude")
+    ds = xr.Dataset(
+        {
+            "swvl1": xr.DataArray(np.full((1, 2, 2), 11.0), dims=dims, coords=coords),
+            "stl1": xr.DataArray(np.full((1, 2, 2), 22.0), dims=dims, coords=coords),
+            "t2m": xr.DataArray(np.full((1, 2, 2), 33.0), dims=dims, coords=coords),
+        }
+    )
+    path = tmp_path / "batched.nc"
+    ds.to_netcdf(path)
+
+    for key, expected in (
+        ("soil_water_1", 11.0),
+        ("soil_temperature_1", 22.0),
+        ("temperature", 33.0),
+    ):
+        _ts, values, _la, _lo = tin.load_monthly(str(path), tin.VARIABLES[key])
+        assert np.allclose(values[0], expected), f"{key} read the wrong variable"
 
 
 # --------------------------------------------------------------------------
@@ -312,3 +389,112 @@ def test_geopotential_converts_to_height_in_metres(tin):
     convert = tin.VARIABLES["geopotential_pl"]["convert"]
     # 1000 hPa geopotential is near 100 m2/s2 over low ground.
     assert convert(np.array([9806.65])).tolist() == pytest.approx([1000.0])
+
+
+# --------------------------------------------------------------------------
+# _open_monthly_dataset: the CDS zip-of-streams response
+# --------------------------------------------------------------------------
+# The CDS returns a plain NetCDF when every requested variable shares one
+# internal stream, and a zip of one NetCDF per stream when they do not --
+# still named `.nc`. The Mleiha single-level request (mean sea level pressure,
+# land-sea mask, soil type, geopotential, clear-sky solar radiation,
+# convective snowfall rate) spans three streams and came back zipped, which
+# failed with "did not find a match in any of xarray's currently installed IO
+# backends" after a four-hour queue wait. The members also carry different
+# hours on the first of the month -- 06:00 for accumulated and mean-rate
+# fields, 00:00 for instantaneous ones -- so they do not align as downloaded.
+
+
+def _stream_dataset(names, hour, months=3):
+    """One zip member: the variables of a single CDS stream, stamped at `hour`."""
+    times = [
+        np.datetime64(f"2000-{month:02d}-01T{hour:02d}:00:00")
+        for month in range(1, months + 1)
+    ]
+    lats = np.array([25.25, 25.0, 24.75], dtype="float32")
+    lons = np.array([55.5, 55.75], dtype="float32")
+    data = {}
+    for offset, name in enumerate(names):
+        values = np.full((months, 3, 2), float(offset + 1), dtype="float32")
+        data[name] = xr.DataArray(
+            values,
+            dims=("valid_time", "latitude", "longitude"),
+            coords=dict(valid_time=times, latitude=lats, longitude=lons),
+        )
+    return xr.Dataset(data)
+
+
+def _write_stream_zip(tmp_path, streams):
+    """Writes `streams` as a CDS-style zip named `.nc`, returning its path."""
+    import zipfile
+
+    members = []
+    for index, (names, hour) in enumerate(streams):
+        member = tmp_path / f"data_stream-moda_{index}.nc"
+        _stream_dataset(names, hour).to_netcdf(member)
+        members.append(member)
+
+    path = tmp_path / "zipped_monthly.nc"
+    with zipfile.ZipFile(path, "w") as archive:
+        for member in members:
+            archive.write(member, arcname=member.name)
+            member.unlink()
+    return path
+
+
+def test_open_monthly_dataset_merges_a_zip_of_streams(tin, tmp_path):
+    path = _write_stream_zip(
+        tmp_path,
+        [(["msl", "lsm", "slt", "z"], 0), (["ssrdc"], 6), (["csfr"], 6)],
+    )
+    ds = tin._open_monthly_dataset(str(path))
+    assert set(ds.data_vars) == {"msl", "lsm", "slt", "z", "ssrdc", "csfr"}, (
+        "every requested variable must survive the merge"
+    )
+    assert ds.sizes["valid_time"] == 3, "the months must not be duplicated"
+
+
+def test_open_monthly_dataset_passes_plain_netcdf_through(tin, tmp_path):
+    path = tmp_path / "plain.nc"
+    _monthly_dataset().to_netcdf(path)
+    ds = tin._open_monthly_dataset(str(path))
+    assert "field" in ds.data_vars
+
+
+def test_load_monthly_reads_each_variable_out_of_a_zip(tin, tmp_path):
+    """The whole point of batching: one download read once per variable."""
+    path = _write_stream_zip(
+        tmp_path,
+        [(["msl", "slt"], 0), (["ssrdc"], 6), (["csfr"], 6)],
+    )
+    # msl is the first name of its stream and slt the second, so the fill
+    # values differ: picking the wrong variable cannot pass unnoticed.
+    expected = {"mean_sea_level_pressure": 1.0, "soil_type": 2.0}
+    for name, fill in expected.items():
+        timestamps, values, lats, lons = tin.load_monthly(
+            str(path), tin.VARIABLES[name]
+        )
+        assert len(timestamps) == 3
+        assert all(t.day == 1 and t.hour == 0 for t in timestamps)
+        assert np.allclose(values[0], fill), f"{name} came back as another variable"
+        assert len(lats) == 3 and len(lons) == 2
+
+
+def test_month_starts_snaps_every_stream_to_the_same_axis(tin):
+    """Accumulated streams are stamped 06:00; instantaneous ones 00:00."""
+    accumulated = _stream_dataset(["ssrdc"], hour=6)["valid_time"]
+    instantaneous = _stream_dataset(["msl"], hour=0)["valid_time"]
+    assert not np.array_equal(accumulated.values, instantaneous.values)
+    assert np.array_equal(
+        tin._month_starts(accumulated), tin._month_starts(instantaneous)
+    ), "the two stream stamps must snap to one axis, or the merge cannot align"
+
+
+def test_open_monthly_dataset_fatals_on_a_zip_with_no_netcdf(tin, tmp_path):
+    import zipfile
+
+    path = tmp_path / "empty.nc"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("readme.txt", "no data here")
+    with pytest.raises(SystemExit):
+        tin._open_monthly_dataset(str(path))
